@@ -98,6 +98,18 @@ npm run build          # -> dist/
   sftp-download-progress / sftp-upload-progress`）；若后端把 sftp 进度发成独立 Tauri 事件
   `sftp-upload-progress` / `sftp-download-progress`，bridge 已做归一化转发到 `onEvent`。
 
+## 应用图标
+
+- 源文件：`src-tauri/icons/icon.svg`（128 网格、圆角 28，单剪影 + 单一线宽，保证 16px 可辨识）；
+  `tauri.conf.json` 的 `bundle.icon` 只引用 `icons/icon.ico`，因此只需维护这一个产物。
+- `icon.ico` 为**多尺寸 PNG 压缩 ICO**（16/24/32/48/64/128/256）。多尺寸是必要的：Windows 任务栏/标题栏
+  取 16~32px，Alt-Tab 取 64~256px；托盘图标走 `app.default_window_icon()`，同样受益于小尺寸条目。
+- 修改图标后重新生成（任选其一）：
+  - Tauri CLI：先把 SVG 导出 1024×1024 PNG，再 `npx tauri icon path/to/icon.png`（会一并生成
+    `icon.icns` 与 Windows Store 的 `Square*Logo.png`，本项目未使用，可只取 `icon.ico`）；
+  - 或 node + sharp：按 16/24/32/48/64/128/256 渲染 PNG，再按 ICO 头（`ICONDIR` + 每条
+    `ICONDIRENTRY`，256 的宽高字节写 0）拼接，图片段用 PNG 原样嵌入。
+
 ## TODO(verify) 重点复核点
 
 - `src/nimbus-bridge.js`：

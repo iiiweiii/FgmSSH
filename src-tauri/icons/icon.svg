@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- FgmSSH 应用图标源文件 (方案 B · 终端窗口)
+     生成 src-tauri/icons/icon.ico 的方式: 见 README-BUILD.md「应用图标」一节
+     (sharp 渲染 16/24/32/48/64/128/256 多尺寸 PNG -> 打包为 PNG 压缩 ICO)
+     设计约束: 单一主剪影 + 单一线宽, 保证 16px 下仍可辨识 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1B2635"/>
+      <stop offset="1" stop-color="#0B1018"/>
+    </linearGradient>
+    <clipPath id="squircle">
+      <rect width="128" height="128" rx="28"/>
+    </clipPath>
+  </defs>
+
+  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
+
+  <!-- 标题栏: 极淡的亮带, 16px 下退化为一条高光, 不抢图形 -->
+  <g clip-path="url(#squircle)">
+    <rect width="128" height="34" fill="#ffffff" opacity="0.07"/>
+  </g>
+
+  <!-- 窗口控制点 (40px 以下会糊成色块, 属于可接受的次要细节) -->
+  <circle cx="26" cy="17" r="4" fill="#FF6B6B" opacity="0.85"/>
+  <circle cx="40" cy="17" r="4" fill="#F5B64C" opacity="0.85"/>
+  <circle cx="54" cy="17" r="4" fill="#3ECF8E" opacity="0.85"/>
+
+  <!-- 提示符 >_ -->
+  <path d="M44 62 L60 76 L44 90" fill="none" stroke="#4FD1C5" stroke-width="10"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M66 86 H92" stroke="#4FD1C5" stroke-width="10" stroke-linecap="round"/>
+</svg>

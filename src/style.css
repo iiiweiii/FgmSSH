@@ -839,6 +839,79 @@ body.is-resizing * { cursor: col-resize !important; }
 .btn-primary:hover { filter: brightness(1.1); }
 .btn-primary:active { transform: scale(0.98); }
 
+/* ============ 名称输入弹窗 (新建文件夹等单字段命名; 复用 modal-overlay + modal) ============ */
+/* 说明: 只新增样式, 不改动既有 .modal/.btn-* 规则, 避免影响连接/隧道/监控等既有弹窗 */
+.name-dialog { width: 420px; }
+.name-dialog .modal-body { padding: 0 20px 4px; }
+/* 目标目录提示 (展示「在哪个目录下创建」, 路径过长时换行不撑破弹窗) */
+.name-desc {
+  margin: 0 0 14px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-dim);
+  word-break: break-all;
+}
+.field-hint {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-faint);
+}
+/* 行内错误: 文案 + 红色边框双重反馈 (不单靠颜色区分) */
+.field-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--red);
+}
+.field-error[hidden] { display: none; }
+.name-dialog .form-group input[aria-invalid="true"] {
+  border-color: var(--red);
+  box-shadow: 0 0 0 3px rgba(255, 93, 93, 0.16);
+}
+.name-dialog .form-group input:read-only { opacity: 0.65; cursor: progress; }
+
+/* 提交中: 按钮内嵌旋转指示器 + 文案切换 (「创建」-> 「创建中…」) */
+.btn-with-spinner { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.btn-spinner {
+  display: none;
+  width: 12px; height: 12px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: btnSpin 0.7s linear infinite;
+}
+.btn-with-spinner.loading .btn-spinner { display: inline-block; }
+@keyframes btnSpin { to { transform: rotate(360deg); } }
+/* 禁用态: 去掉 hover 提亮与按下缩放, 避免「像还能点」的误导 */
+.name-dialog .btn-primary:disabled { cursor: not-allowed; filter: none; opacity: 0.7; box-shadow: none; }
+.name-dialog .btn-primary:disabled:active { transform: none; }
+.name-dialog .btn-cancel:disabled { cursor: not-allowed; opacity: 0.5; }
+.name-dialog .btn-cancel:disabled:hover { color: var(--text-dim); border-color: var(--border); }
+
+/* 键盘可见焦点 (鼠标点击不出现, 仅 Tab 聚焦时出现) */
+.name-dialog button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* 仅供读屏播报的状态文本 (视觉隐藏, 不占布局) */
+.sr-only {
+  position: absolute; width: 1px; height: 1px;
+  padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+
+/* 窄屏 (<520px, 例如小窗口/Surface 竖屏): 弹窗贴身铺满可用宽度, 按钮整行堆叠且主操作在上 */
+@media (max-width: 520px) {
+  .name-dialog { width: 100%; max-width: calc(100vw - 24px); }
+  .name-dialog .modal-body { max-height: 46vh; }
+  .name-dialog .modal-footer { flex-direction: column-reverse; gap: 8px; }
+  .name-dialog .modal-footer button { width: 100%; padding: 11px 20px; }
+}
+
 /* ============ 主机密钥指纹校验弹窗 (TOFU, 防中间人) ============ */
 .check-row {
   display: flex; align-items: center; gap: 8px;
@@ -1965,7 +2038,7 @@ body.terminal-fullscreen .terminal-host { padding: 0 8px; }
 .settings-install { display: flex; flex-direction: column; gap: 8px; padding: 2px 0 10px; }
 .settings-install-btn { padding: 8px 16px; font-size: 13px; }
 .settings-install-btn:disabled { opacity: 0.55; cursor: default; }
-.settings-progress { display: flex; flex-direction: column; gap: 4px; }
+.settings-progress { display: flex; flex-direction: column; gap: 6px; }
 .settings-progress-track {
   height: 6px;
   border-radius: 3px;
@@ -1977,9 +2050,49 @@ body.terminal-fullscreen .terminal-host { padding: 0 8px; }
   width: 0%;
   border-radius: 3px;
   background: linear-gradient(90deg, var(--accent), #7c5cff);
-  transition: width 0.2s ease;
+  /* 线性过渡: 百分比事件按 ~120ms 节奏到达, 线性补间才不出现「跳格」 */
+  transition: width 0.25s linear, background 0.2s ease;
 }
-.settings-progress-text { font-size: 12px; color: var(--text-dim); }
+/* 结果用颜色 + 文案双通道表达, 不依赖动画/位置 */
+.settings-progress-fill.is-done { background: var(--green); }
+.settings-progress-fill.is-error { background: var(--red); }
+/* 总量未知 (响应无 Content-Length): 不确定态扫光, 不假装成 0% 卡死 */
+.settings-progress.is-indeterminate .settings-progress-fill {
+  width: 36%;
+  background: var(--accent);
+  animation: progSweep 1.15s ease-in-out infinite;
+}
+@keyframes progSweep {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(330%); }
+}
+.settings-progress-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+/* 左侧明细 (已下载/总大小/速度/剩余时间) 单行省略, 频繁变化不撑破面板宽度 */
+.settings-progress-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.settings-progress-pct {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings-progress-fill { transition: none; }
+  .settings-progress.is-indeterminate .settings-progress-fill { animation: none; width: 100%; opacity: 0.45; }
+}
 
 /* ============ 配置导出/导入密码弹窗 (Roadmap ⑤) ============ */
 .config-pwd-modal { width: 420px; }

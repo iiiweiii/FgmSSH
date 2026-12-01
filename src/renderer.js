@@ -1601,23 +1601,225 @@ function refreshDir(session) {
   loadDir(session.sessionId, session.currentPath);
 }
 
-// 新建文件夹
-async function mkdirPrompt(session) {
-  const name = prompt(T('请输入新文件夹名称'), T('新建文件夹'));
-  if (!name || !name.trim()) return;
-  const trimmed = name.trim();
-  if (!isValidEntryName(trimmed)) {
-    toast(T('名称不能包含 / 或 ..'), 'error');
+// ============ 名称输入弹窗 (取代原生 prompt; 用于「只填一个名字」的场景) ============
+// 设计约束:
+//   - 复用既有 modal-overlay + modal 外观与 CSS 变量, 不引入组件体系, DOM 仅 #nameDialog 一块;
+//   - 真正的提交动作由调用方以 onSubmit 注入 -> 仍走 window.nimbus.sftpMkdir, 数据提交方式不变;
+//   - 交互: 打开即聚焦并全选; Enter 提交 (输入法组合期间不提交); Esc / 取消 / 遮罩 / 关闭按钮均关闭;
+//   - 提交中: 按钮禁用 + aria-busy + 文案切换, 防重复提交; 失败时就地显示错误并保留已输入内容;
+//   - 无障碍: role=dialog / aria-modal / aria-labelledby|describedby; 错误 role=alert; Tab 焦点陷阱;
+//     关闭后焦点回到触发元素 (如 SFTP 工具栏「新建文件夹」按钮)。
+const NAME_MAX_LEN = 255;
+let nameDialogCtx = null;        // { onSubmit, resolve, returnFocusEl, confirmText, submitting }
+let nameDialogComposing = false; // 输入法组合中标记 (组合期回车只确认候选词)
+
+function isNameDialogOpen() {
+  const el = $('#nameDialog');
+  return !!el && el.style.display === 'flex';
+}
+
+// 设置/清除行内错误: 文案 + aria-invalid 同步, 供读屏播报与红色边框样式复用
+function setNameDialogError(message) {
+  const input = $('#nameDialogInput');
+  const errEl = $('#nameDialogError');
+  if (!input || !errEl) return;
+  if (message) {
+    errEl.textContent = message;
+    errEl.hidden = false;
+    input.setAttribute('aria-invalid', 'true');
+  } else {
+    errEl.textContent = '';
+    errEl.hidden = true;
+    input.setAttribute('aria-invalid', 'false');
+  }
+}
+
+// 名称校验: 与原逻辑 (isValidEntryName) 语义一致, 仅把单一 toast 拆成可定位的行内提示
+function validateEntryName(raw) {
+  const name = String(raw == null ? '' : raw).trim();
+  if (!name) return { ok: false, error: T('请输入文件夹名称') };
+  if (name.length > NAME_MAX_LEN) return { ok: false, error: T('名称过长, 最多 {0} 个字符', NAME_MAX_LEN) };
+  if (name.includes('/')) return { ok: false, error: T('名称不能包含 /') };
+  if (name.includes('..')) return { ok: false, error: T('名称不能包含 ..') };
+  if (!isValidEntryName(name)) return { ok: false, error: T('名称不能包含 / 或 ..') };
+  return { ok: true, name };
+}
+
+// 提交中状态: 锁定输入与两个按钮, 主按钮显示 spinner + 「创建中…」, 并写入读屏状态文本
+function setNameDialogSubmitting(submitting, confirmText) {
+  const submitBtn = $('#nameDialogSubmit');
+  const submitText = $('#nameDialogSubmitText');
+  const cancelBtn = $('#nameDialogCancel');
+  const closeBtn = $('#nameDialogClose');
+  const input = $('#nameDialogInput');
+  const status = $('#nameDialogStatus');
+  const overlay = $('#nameDialog');
+  if (nameDialogCtx) nameDialogCtx.submitting = !!submitting;
+  if (submitBtn) {
+    submitBtn.disabled = !!submitting;
+    submitBtn.classList.toggle('loading', !!submitting);
+    submitBtn.setAttribute('aria-busy', submitting ? 'true' : 'false');
+  }
+  if (submitText) submitText.textContent = submitting ? T('创建中...') : (confirmText || T('创建'));
+  if (cancelBtn) cancelBtn.disabled = !!submitting;
+  if (closeBtn) closeBtn.disabled = !!submitting;
+  if (input) input.readOnly = !!submitting;
+  if (overlay) overlay.classList.toggle('is-busy', !!submitting);
+  if (status) status.textContent = submitting ? T('正在创建, 请稍候') : '';
+}
+
+// 打开弹窗; 返回 Promise<boolean>: true = 提交成功, false = 取消/关闭
+function openNameDialog(opts = {}) {
+  return new Promise((resolve) => {
+    const overlay = $('#nameDialog');
+    const input = $('#nameDialogInput');
+    if (!overlay || !input) { resolve(false); return; }
+    // 上一个实例仍在等待时先关闭, 避免 Promise 悬挂
+    if (nameDialogCtx) closeNameDialog(false);
+
+    const title = $('#nameDialogTitle');
+    const desc = $('#nameDialogDesc');
+    const label = $('#nameDialogLabel');
+    const hint = $('#nameDialogHint');
+    if (title) title.textContent = opts.title || T('新建文件夹');
+    if (desc) {
+      desc.textContent = opts.description || '';
+      desc.hidden = !opts.description;
+    }
+    if (label) label.textContent = opts.label || T('文件夹名称');
+    if (hint) hint.textContent = opts.hint || T('不能包含 / 与 .., 最多 255 个字符');
+
+    input.value = opts.value || '';
+    input.placeholder = opts.placeholder || '';
+    nameDialogComposing = false;
+    setNameDialogError('');
+
+    nameDialogCtx = {
+      onSubmit: opts.onSubmit,
+      resolve,
+      returnFocusEl: opts.returnFocusEl || document.activeElement,
+      confirmText: opts.confirmText,
+      submitting: false,
+    };
+    setNameDialogSubmitting(false, opts.confirmText);
+
+    overlay.style.display = 'flex';
+    overlay.setAttribute('aria-hidden', 'false');
+    // 等一帧再聚焦: 隐藏容器内直接 focus 在部分 WebView 下无效
+    requestAnimationFrame(() => {
+      if (!nameDialogCtx) return;
+      input.focus();
+      input.select();
+    });
+  });
+}
+
+// 关闭弹窗 (confirmed=true 表示提交成功, 允许在提交中关闭)
+function closeNameDialog(confirmed) {
+  const ctx = nameDialogCtx;
+  if (!ctx) return;
+  // 提交中的 IPC 请求无法撤回, 半途关闭会让结果无处落地 -> 拦截取消/关闭, 仅放行成功回调
+  if (ctx.submitting && confirmed !== true) return;
+  const overlay = $('#nameDialog');
+  const input = $('#nameDialogInput');
+  nameDialogCtx = null;
+  // 复位提交中态 (按钮/文案/aria-busy), 避免下次打开前残留「创建中…」的禁用外观
+  setNameDialogSubmitting(false, ctx.confirmText);
+  if (input) { input.readOnly = false; input.value = ''; }
+  setNameDialogError('');
+  if (overlay) {
+    overlay.style.display = 'none';
+    overlay.setAttribute('aria-hidden', 'true');
+    overlay.classList.remove('is-busy');
+  }
+  // 焦点归还触发按钮: 键盘用户关闭后不必重新 Tab 一遍
+  const ret = ctx.returnFocusEl;
+  if (ret && typeof ret.focus === 'function' && document.contains(ret)) ret.focus();
+  ctx.resolve(confirmed === true);
+}
+
+// 提交: 先本地校验, 再交给调用方的 onSubmit; 失败就地报错并保留输入, 不关弹窗
+async function submitNameDialog() {
+  const ctx = nameDialogCtx;
+  if (!ctx || ctx.submitting) return;
+  const input = $('#nameDialogInput');
+  const result = validateEntryName(input ? input.value : '');
+  if (!result.ok) {
+    setNameDialogError(result.error);
+    if (input) { input.focus(); input.select(); }
     return;
   }
-  const remotePath = joinRemotePath(session.currentPath, trimmed);
-  const res = await window.nimbus.sftpMkdir(session.sessionId, remotePath);
-  if (res.ok) {
-    toast(T('文件夹已创建'), 'success');
-    loadDir(session.sessionId, session.currentPath);
-  } else {
-    toast(res.error || T('创建文件夹失败'), 'error');
+  setNameDialogError('');
+  setNameDialogSubmitting(true, ctx.confirmText);
+  try {
+    await ctx.onSubmit(result.name);
+    closeNameDialog(true);
+  } catch (err) {
+    setNameDialogSubmitting(false, ctx.confirmText);
+    setNameDialogError((err && err.message) || T('操作失败, 请重试'));
+    if (input) { input.focus(); input.select(); }
   }
+}
+
+function initNameDialogEvents() {
+  const overlay = $('#nameDialog');
+  const form = $('#nameDialogForm');
+  const input = $('#nameDialogInput');
+  if (!overlay || !form || !input) return;
+
+  // 统一走 submit 事件: 回车与点击主按钮同一条路径, 避免 form 默认提交刷新页面
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (nameDialogComposing) return; // 输入法组合期回车只用于确认候选词
+    submitNameDialog();
+  });
+  $('#nameDialogCancel').addEventListener('click', () => closeNameDialog(false));
+  $('#nameDialogClose').addEventListener('click', () => closeNameDialog(false));
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) closeNameDialog(false); });
+
+  // 开始修正即清除旧错误 (错误只保留到用户下一次输入为止)
+  input.addEventListener('input', () => {
+    const errEl = $('#nameDialogError');
+    if (errEl && !errEl.hidden) setNameDialogError('');
+  });
+  input.addEventListener('compositionstart', () => { nameDialogComposing = true; });
+  input.addEventListener('compositionend', () => { nameDialogComposing = false; });
+
+  // Tab 焦点陷阱: 首尾循环, 焦点不逃到背景的终端/侧边栏
+  overlay.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return;
+    const items = Array.from(overlay.querySelectorAll('button:not([disabled]), input:not([disabled])'));
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !overlay.contains(document.activeElement))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  });
+}
+
+// 新建文件夹 (弹窗版: 提交路径与旧 prompt 版本完全一致, 仅替换输入/校验/反馈方式)
+async function mkdirPrompt(session) {
+  const created = await openNameDialog({
+    title: T('新建文件夹'),
+    description: T('将在 {0} 下创建新文件夹', session.currentPath || '/'),
+    label: T('文件夹名称'),
+    placeholder: T('例如: logs'),
+    confirmText: T('创建'),
+    returnFocusEl: $('#sftpMkdirBtn'),
+    onSubmit: async (name) => {
+      const remotePath = joinRemotePath(session.currentPath, name);
+      const res = await window.nimbus.sftpMkdir(session.sessionId, remotePath);
+      if (!res || !res.ok) throw new Error((res && res.error) || T('创建文件夹失败'));
+    },
+  });
+  if (!created) return;
+  toast(T('文件夹已创建'), 'success');
+  loadDir(session.sessionId, session.currentPath);
 }
 
 // 下载文件 (选择本地保存路径; 支持断点续传, 进度经 sftp-download-progress 事件更新)
@@ -2089,6 +2291,20 @@ function initUpdateCheck() {
     // 点击徽标 -> 直接打开设置面板 (可在软件内完成下载与安装)
     btn.addEventListener('click', () => openSettingsPanel());
   }
+}
+
+// 绑定更新下载进度事件 (init 时调用一次; 沙箱/纯浏览器无 onUpdateProgress 时静默跳过)
+// 事件由后端 update_download 在下载循环里按 ~120ms 节奏广播, 负载 { received, total }
+function initUpdateProgress() {
+  if (!window.nimbus || typeof window.nimbus.onUpdateProgress !== 'function') return;
+  window.nimbus.onUpdateProgress((payload) => {
+    try {
+      handleUpdateProgress(payload);
+    } catch (e) {
+      // 进度渲染异常不应打断下载/安装流程
+      console.warn('[update] 进度渲染失败:', e);
+    }
+  });
 }
 
 // 串行上传多个本地文件到会话当前目录 (按钮上传与拖拽上传共用)
@@ -2856,6 +3072,7 @@ function initPreviewEvents() {
 // 版本号由构建期注入 (vite define: __APP_VERSION__); 更新检查复用后端 update_check。
 let settingsUpdateState = null; // 最近一次检查结果 { ok, hasUpdate, current, latest, url, assets }
 let settingsUpdating = false;   // 下载/安装进行中 (防重入)
+let updateError = '';           // 最近一次下载/安装失败文案 (非空时面板保留红色错误进度条)
 let appSettings = {};           // settings.json 缓存 (minimizeToTray / lang 等)
 
 // 读取全局设置 (settings.json) 并同步到设置面板
@@ -2887,15 +3104,101 @@ function pickUpdateAsset(res) {
   return exes.find((a) => /portable/i.test(a.name)) || null;
 }
 
-// 更新进度条 (show=false 时隐藏)
-function setUpdateProgress(show, pct, text) {
+// ---- 更新下载进度 ----
+// 数据来源: 后端 update_download 每 ~120ms 广播 update:progress { received, total }
+// (total 在响应缺 Content-Length 时为 null), 前端据此渲染进度条 + 速度/剩余时间。
+// state: 'active'(进行中) | 'indeterminate'(总量未知) | 'done'(完成) | 'error'(失败)
+let updateProgressStat = null; // { lastTs, lastBytes, speed } 仅用于估算速度, 不参与业务判断
+
+// 重置进度区 (新一轮检查/下载前调用, 清掉上一轮的百分比与速度采样)
+function resetUpdateProgress() {
+  updateProgressStat = null;
+  setUpdateProgress(false);
+}
+
+function formatSpeed(bytesPerSec) {
+  const v = Number(bytesPerSec);
+  if (!v || v <= 0) return '';
+  return formatSize(Math.round(v)) + '/s';
+}
+
+function formatEta(seconds) {
+  const sec = Number(seconds);
+  if (!isFinite(sec) || sec <= 0) return '';
+  const s = Math.round(sec);
+  if (s < 60) return T('剩余 {0} 秒', s);
+  // 超过 1 分钟统一按「X 分 YY 秒」显示 (总分钟数不拆分小时, 更新包不会大到需要读小时)
+  return T('剩余 {0} 分 {1} 秒', Math.floor(s / 60), String(s % 60).padStart(2, '0'));
+}
+
+// 渲染进度区: pct 为 null 时走不确定态 (不写死宽度, 交给 CSS 扫光动画)
+function setUpdateProgress(show, pct, text, state) {
   const wrap = $('#settingsProgress');
+  const bar = $('#settingsProgressBar');
   const fill = $('#settingsProgressFill');
   const label = $('#settingsProgressText');
+  const pctEl = $('#settingsProgressPct');
   if (!wrap) return;
   wrap.style.display = show ? 'flex' : 'none';
-  if (fill) fill.style.width = Math.max(0, Math.min(100, pct || 0)) + '%';
+  wrap.setAttribute('aria-hidden', show ? 'false' : 'true');
+  if (!show) return;
+  const indeterminate = state === 'indeterminate';
+  const pctValue = Math.max(0, Math.min(100, Math.round(pct || 0)));
+  wrap.classList.toggle('is-indeterminate', indeterminate);
+  if (fill) {
+    fill.classList.toggle('is-done', state === 'done');
+    fill.classList.toggle('is-error', state === 'error');
+    // 不确定态宽度交给 CSS 动画; 失败态保留上一次的宽度(染红), 不清零成空条
+    if (indeterminate) fill.style.width = '';
+    else if (state !== 'error') fill.style.width = pctValue + '%';
+  }
   if (label) label.textContent = text || '';
+  // 失败/不确定态不显示百分比数字, 避免 0% 或残留值误导
+  if (pctEl) pctEl.textContent = (indeterminate || state === 'error') ? '' : pctValue + '%';
+  if (bar) {
+    bar.setAttribute('aria-valuetext', text || '');
+    if (indeterminate) {
+      bar.removeAttribute('aria-valuenow');   // 不确定进度: 读屏只播报描述文本
+      bar.setAttribute('aria-busy', 'true');
+    } else {
+      bar.setAttribute('aria-valuenow', String(pctValue));
+      bar.setAttribute('aria-busy', state === 'active' ? 'true' : 'false');
+    }
+  }
+}
+
+// 处理一条 update:progress 事件 -> 更新进度条 (含速度/剩余时间估算)
+function handleUpdateProgress(payload) {
+  // 只接受「本次下载」的事件: 上一次失败/完成后的迟到事件一律丢弃
+  if (!settingsUpdating) return;
+  const received = Math.max(0, Number(payload && payload.received) || 0);
+  const totalRaw = Number(payload && payload.total);
+  const total = totalRaw > 0 ? totalRaw : 0;
+
+  const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  if (!updateProgressStat) updateProgressStat = { lastTs: now, lastBytes: received, speed: 0 };
+  const st = updateProgressStat;
+  const dt = (now - st.lastTs) / 1000;
+  if (dt >= 0.3 && received >= st.lastBytes) {
+    const inst = (received - st.lastBytes) / dt;
+    // 指数平滑: 避免速度数字每次事件都大幅跳动
+    st.speed = st.speed > 0 ? (st.speed * 0.7 + inst * 0.3) : inst;
+    st.lastTs = now;
+    st.lastBytes = received;
+  }
+  const speedText = formatSpeed(st.speed);
+
+  if (total > 0) {
+    const pct = Math.min(100, Math.round((received / total) * 100));
+    const eta = st.speed > 0 ? formatEta((total - received) / st.speed) : '';
+    const text = [formatSize(received) + ' / ' + formatSize(total), speedText, eta]
+      .filter(Boolean).join(' · ');
+    setUpdateProgress(true, pct, text, 'active');
+  } else {
+    // 无总大小: 用「已下载」+ 速度给出可感知的进度, 而不是卡在 0%
+    const text = [T('已下载 {0}', formatSize(received)), speedText].filter(Boolean).join(' · ');
+    setUpdateProgress(true, null, text, 'indeterminate');
+  }
 }
 
 // 应用内下载并安装更新: 下载 -> 校验 -> 自替换 -> 自动重启 (本进程退出)
@@ -2911,8 +3214,11 @@ async function startUpdateInstall() {
   if (!confirm(T('确定现在下载并安装 v{0} 吗？应用将自动重启。', res.latest || ''))) return;
 
   settingsUpdating = true;
+  updateError = '';
+  resetUpdateProgress();                 // 清掉上一轮残留的百分比/速度采样
   updateSettingsPanel();
-  setUpdateProgress(true, 0, T('正在下载 {0}%', 0));
+  // 首帧先给不确定态: 真实速率要等第一个 update:progress 事件, 避免先显示假的 0%
+  setUpdateProgress(true, null, T('正在下载...'), 'indeterminate');
 
   let dl;
   try {
@@ -2922,15 +3228,18 @@ async function startUpdateInstall() {
   }
   if (!dl || !dl.ok || !dl.path) {
     settingsUpdating = false;
-    setUpdateProgress(false);
+    // 失败态留在面板里 (红色 + 文案), 不随 toast 一起消失, 便于用户看清原因后重试
+    const failMsg = (dl && dl.error) || T('未知错误');
+    updateError = T('下载失败: {0}', failMsg);
+    setUpdateProgress(true, null, updateError, 'error');
     updateSettingsPanel();
-    toast(T('下载失败: {0}', (dl && dl.error) || T('未知错误')), 'error');
+    toast(updateError, 'error');
     return;
   }
 
   // 下载完成: 应用更新 (校验 exe 头 -> 启动自替换助手 -> 本进程退出并自动重启)
   const doneMsg = T('下载完成，正在安装并重启...');
-  setUpdateProgress(true, 100, doneMsg);
+  setUpdateProgress(true, 100, doneMsg, 'done');
   const status = $('#settingsUpdateStatus');
   if (status) status.textContent = doneMsg;
   try {
@@ -2938,11 +3247,21 @@ async function startUpdateInstall() {
     if (applied && applied.ok === false) throw new Error(applied.error || T('未知错误'));
   } catch (e) {
     settingsUpdating = false;
-    setUpdateProgress(false);
+    updateError = T('安装失败: {0}', (e && e.message) || T('未知错误'));
+    setUpdateProgress(true, null, updateError, 'error');
     updateSettingsPanel();
-    toast(T('安装失败: {0}', (e && e.message) || T('未知错误')), 'error');
+    toast(updateError, 'error');
+    return;
   }
-  // 成功路径: 进程随后退出并重启, 无需恢复 UI
+  // 成功路径: 进程随后退出并重启, 通常不需要恢复 UI。
+  // 兜底: 若自替换因进程占用/权限未能重启 (极少见), 15s 后解除按钮锁定, 避免界面永久禁用。
+  setTimeout(() => {
+    if (!settingsUpdating) return;
+    settingsUpdating = false;
+    updateError = T('安装未完成, 请手动重启应用');
+    setUpdateProgress(true, null, updateError, 'error');
+    updateSettingsPanel();
+  }, 15000);
 }
 
 function openSettingsPanel() {
@@ -2989,23 +3308,30 @@ function updateSettingsPanel() {
     link.style.display = url ? '' : 'none';
     link.dataset.url = url;
   }
-  // 应用内更新入口: 仅在有更新且未在更新中时显示
+  // 应用内更新入口: 有可用更新、正在更新、或上次更新失败时都要显示
+  // (失败时保留进度区, 用户能看清错误并直接重试; 也保证下载中关掉面板再打开仍能看到进度)
   const installWrap = $('#settingsInstallWrap');
   if (installWrap) {
     const canInstall = !!(settingsUpdateState && settingsUpdateState.ok === true
-      && settingsUpdateState.hasUpdate && !settingsUpdating);
-    installWrap.style.display = canInstall ? '' : 'none';
+      && settingsUpdateState.hasUpdate);
+    installWrap.style.display = (canInstall || settingsUpdating || !!updateError) ? '' : 'none';
   }
   const installBtn = $('#settingsInstallBtn');
   if (installBtn) installBtn.disabled = settingsUpdating;
+  const checkBtn = $('#settingsCheckUpdateBtn');
+  if (checkBtn) checkBtn.disabled = settingsUpdating;
 }
 
 // 手动检查更新 (结果仅展示, 不自动下载)
 async function checkUpdate() {
+  if (settingsUpdating) return;   // 下载/安装中重复点击会打断状态机, 直接忽略
   const status = $('#settingsUpdateStatus');
   const btn = $('#settingsCheckUpdateBtn');
   if (btn) btn.disabled = true;
   if (status) status.textContent = T('检查中...');
+  // 新一轮检查: 清掉上一轮的失败文案与进度残影
+  updateError = '';
+  resetUpdateProgress();
   try {
     settingsUpdateState = await window.nimbus.updateCheck();
   } catch (e) {
@@ -3772,20 +4098,8 @@ async function init() {
   $('#settingsClose').addEventListener('click', closeSettingsPanel);
   $('#settingsCheckUpdateBtn').addEventListener('click', checkUpdate);
   $('#settingsInstallBtn').addEventListener('click', startUpdateInstall);
-  // 下载进度 (后端 update:progress 事件)
-  if (typeof window.nimbus.onUpdateProgress === 'function') {
-    window.nimbus.onUpdateProgress((p) => {
-      if (!settingsUpdating) return;
-      const received = (p && p.received) || 0;
-      const total = p && p.total;
-      if (total) {
-        const pct = Math.min(100, Math.round((received / total) * 100));
-        setUpdateProgress(true, pct, T('正在下载 {0}%', pct));
-      } else {
-        setUpdateProgress(true, 0, T('正在下载...'));
-      }
-    });
-  }
+  // 下载进度 (后端 update:progress 事件 -> 进度条 + 速度/剩余时间)
+  initUpdateProgress();
   $('#settingsUpdateLink').addEventListener('click', (e) => {
     const url = e.currentTarget.dataset.url || '';
     if (url && window.nimbus && window.nimbus.openExternal) window.nimbus.openExternal(url).catch(() => {});
@@ -4034,6 +4348,16 @@ async function init() {
 
   // 快捷键
   document.addEventListener('keydown', (e) => {
+    // 名称弹窗打开时: 只响应 Esc (关闭), 其余全局快捷键 (Ctrl+N / Ctrl+K 等) 一律屏蔽,
+    // 避免在弹窗之上再叠一层弹窗; Tab 焦点陷阱由 initNameDialogEvents 内的局部监听处理。
+    // 例外: 主机密钥弹窗 (安全拦截) 若同时存在, 仍由下方优先级链处理
+    if (isNameDialogOpen() && $('#hostKeyModal').style.display !== 'flex') {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeNameDialog(false);
+      }
+      return;
+    }
     const modifier = e.ctrlKey || e.metaKey;
     if (modifier && e.key.toLowerCase() === 'k' && canUseGlobalShortcut(e.target)) {
       e.preventDefault();
@@ -4135,12 +4459,15 @@ async function init() {
     closeConnDrawer();
   });
 
-  // 回车提交
-  $$('.modal input').forEach((input) => {
+  // 回车提交 (仅限连接弹窗; 用 #modalOverlay 限定作用域, 避免命中名称弹窗等其他 .modal 内的输入框)
+  $$('#modalOverlay input').forEach((input) => {
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') handleConnect();
     });
   });
+
+  // 名称输入弹窗 (新建文件夹): 回车提交 / Esc 与遮罩关闭 / 提交中锁定 / Tab 焦点陷阱
+  initNameDialogEvents();
 
   // 初始: SFTP 面板显示占位
   showSftpFor(null);
