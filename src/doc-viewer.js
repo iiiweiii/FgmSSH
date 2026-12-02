@@ -17,7 +17,10 @@
  *   (CSP worker-src blob:) + getDocument({url: nimbus-doc://...}) + canvas 渲染。
  *   注意: 不能用 v6 (依赖 Promise.try, 新引擎才支持), 已锁定 ^4.10.38。
  * - docx: mammoth.browser.js (经典 script 加载) -> convertToHtml(arrayBuffer)。
+ * - 3D 资产 (GLB/STL/OBJ): 见 ./model-viewer.js — three 按需懒加载, 首屏体积不受影响。
  */
+
+import { MODEL_EXTENSIONS, renderModelViewer } from './model-viewer.js';
 
 /**
  * @param {object} deps 宿主注入的依赖 (全部为 renderer.js 现有实现, 语义不变)
@@ -42,10 +45,12 @@ export function createDocViewer(deps) {
   } = deps;
 
   // 文档扩展名白名单 (与后端 DOC_EXTENSIONS 保持一致; 图片走 preview, 不在此列)
+  // 3D 资产 (MODEL_EXTENSIONS) 并入白名单: 打开后由 model-viewer.js 渲染
   const DOC_EXTENSIONS = [
     '.txt', '.log', '.md', '.json', '.yml', '.yaml', '.sh', '.py', '.js', '.ts',
     '.html', '.css', '.xml', '.conf', '.ini', '.csv',
     '.pdf', '.docx', '.doc',
+    ...MODEL_EXTENSIONS,
   ];
 
   // 文档查看器状态: docTabs = docId -> doc 运行时对象; activeDocId 当前显示的文档
@@ -188,6 +193,12 @@ export function createDocViewer(deps) {
     if (doc._pdf && doc._pdf.pdfDoc) {
       try { doc._pdf.pdfDoc.destroy(); } catch (e) {}
     }
+    // 释放 3D 渲染资源 (几何体/材质/贴图 + WebGL context): 不释放会占满浏览器
+    // 约 16 个 context 的上限, 后续任何 canvas 都会创建失败
+    if (typeof doc._disposeModel === 'function') {
+      try { doc._disposeModel(); } catch (e) {}
+      doc._disposeModel = null;
+    }
     if (activeDocId === docId) {
       activeDocId = null;
       const remainingDocs = [...docTabs.keys()];
@@ -218,6 +229,10 @@ export function createDocViewer(deps) {
       renderDocPdf(doc);
     } else if (doc.ext === '.docx') {
       renderDocDocx(doc);
+    } else if (MODEL_EXTENSIONS.includes(doc.ext)) {
+      // 3D 资产: three 及其 loader 走动态 import, 只有真正打开模型时才下载该 chunk
+      // 返回值是释放函数 (关闭标签时调用), 存到 doc 上供 closeDocTab 使用
+      doc._disposeModel = renderModelViewer(el, doc, { T, escapeHtml });
     } else if (doc.ext === '.doc') {
       el.innerHTML = `<div class="doc-error">${T('旧版 .doc 暂不支持，请转存为 .docx 后打开')}</div>`;
     } else {

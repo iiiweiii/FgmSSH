@@ -32,11 +32,13 @@ use crate::state::AppState;
 /// 图片预览白名单 (team-lead 规格, 收敛 Electron 版去 .bmp)。
 const PREVIEW_EXTENSIONS: &[&str] = &[".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg"];
 
-/// 文档白名单 (文本类 + 二进制类)。
+/// 文档白名单 (文本类 + 二进制类 + 3D 资产)。
 const DOC_EXTENSIONS: &[&str] = &[
     ".txt", ".log", ".md", ".json", ".yml", ".yaml", ".sh", ".py", ".js", ".ts",
     ".html", ".css", ".xml", ".conf", ".ini", ".csv",
     ".pdf", ".docx", ".doc",
+    // 3D 资产 (单文件格式; .gltf 也放行, 但前端会直接提示改用 .glb)
+    ".glb", ".gltf", ".stl", ".obj",
 ];
 /// 文本类 (可在查看器内编辑并保存回远端)。
 const TEXT_DOC_EXTENSIONS: &[&str] = &[
@@ -230,6 +232,12 @@ fn mime_for_ext(ext: &str) -> &'static str {
         ".pdf" => "application/pdf",
         ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ".doc" => "application/msword",
+        // 3D 资产: GLTFLoader/STLLoader/OBJLoader 均按二进制或文本流读取,
+        // 这里的 Content-Type 主要供 DevTools 辨认, 不影响解析
+        ".glb" => "model/gltf-binary",
+        ".gltf" => "model/gltf+json",
+        ".stl" => "model/stl",
+        ".obj" => "text/plain; charset=utf-8",
         _ => "text/plain; charset=utf-8",
     }
 }
@@ -246,6 +254,8 @@ fn kind_for_ext(ext: &str) -> &'static str {
     match ext {
         ".pdf" => "pdf",
         ".docx" | ".doc" => "docx",
+        // 3D 资产: 前端按 kind="model" 走 model-viewer 渲染分支
+        ".glb" | ".gltf" | ".stl" | ".obj" => "model",
         _ => "text",
     }
 }
